@@ -2527,6 +2527,54 @@ function emptyUsage() {
   return { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0, costKnown: false }
 }
 
+// Build a fresh goal-state object with default fields populated from runtime.
+// Used by both the agent-tool setGoal path and the plain-text /goal path so
+// the in-memory goal shape stays in one place.
+function buildGoalState(sessionID, condition, options, meta = {}, lastStatus = "Goal set.") {
+  return {
+    goalId: randomUUID(),
+    runId: randomUUID(),
+    condition,
+    successCriteria: typeof meta.successCriteria === "string" ? meta.successCriteria : "",
+    constraints: typeof meta.constraints === "string" ? meta.constraints : "",
+    mode: normalizeMode(meta.mode) || "normal",
+    sessionID,
+    turnCount: 0,
+    startedAt: Date.now(),
+    pausedAt: 0,
+    totalTokens: 0,
+    usage: emptyUsage(),
+    options,
+    lastStatus,
+    lastAssistantText: "",
+    lastAssistantMessageID: "",
+    lastContinueAt: 0,
+    lastProgressAt: 0,
+    noProgressTurns: 0,
+    noToolCallTurns: 0,
+    blockedReason: "",
+    budgetWrapupSent: false,
+    stopped: false,
+    stopReason: "",
+    promptFailures: 0,
+    formatFailures: 0,
+    compactionEpoch: 0,
+    stalledCompactions: 0,
+    lastCompactionEventID: "",
+    messageSeenSinceCompaction: true,
+    compactionSourceAssistantMessageID: "",
+    executionContext: normalizeExecutionContext(
+      meta.executionContext || currentRuntime().sessionExecutionContexts.get(sessionID),
+    ),
+    continuationClaim: null,
+    messageIDs: new Set(),
+    history: [],
+    checkpoints: [],
+    lastCheckpoint: null,
+    skipNextTerminalCheck: false,
+  }
+}
+
 // Normalize both current OpenCode message info and the flattened shapes used by
 // older SDK adapters. Invalid provider values are ignored so diagnostics can
 // never corrupt budget enforcement or persisted state.
@@ -2969,50 +3017,6 @@ function budgetWrapupNeeded(goal) {
   )
 }
 
-function buildGoalState(sessionID, condition, options, meta = {}, lastStatus = "Goal set.") {
-  return {
-    goalId: randomUUID(),
-    runId: randomUUID(),
-    condition,
-    successCriteria: typeof meta.successCriteria === "string" ? meta.successCriteria : "",
-    constraints: typeof meta.constraints === "string" ? meta.constraints : "",
-    mode: normalizeMode(meta.mode) || "normal",
-    sessionID,
-    turnCount: 0,
-    startedAt: Date.now(),
-    pausedAt: 0,
-    totalTokens: 0,
-    usage: emptyUsage(),
-    options,
-    lastStatus,
-    lastAssistantText: "",
-    lastAssistantMessageID: "",
-    lastContinueAt: 0,
-    lastProgressAt: 0,
-    noProgressTurns: 0,
-    noToolCallTurns: 0,
-    blockedReason: "",
-    budgetWrapupSent: false,
-    stopped: false,
-    stopReason: "",
-    promptFailures: 0,
-    formatFailures: 0,
-    compactionEpoch: 0,
-    stalledCompactions: 0,
-    lastCompactionEventID: "",
-    messageSeenSinceCompaction: true,
-    compactionSourceAssistantMessageID: "",
-    executionContext: normalizeExecutionContext(
-      meta.executionContext || currentRuntime().sessionExecutionContexts.get(sessionID),
-    ),
-    continuationClaim: null,
-    messageIDs: new Set(),
-    history: [],
-    checkpoints: [],
-    lastCheckpoint: null,
-    skipNextTerminalCheck: false,
-  }
-}
 
 const AGENT_UPDATE_STATUSES = new Set(["complete", "blocked", "paused", "resumed"])
 const AGENT_COMPLETE_SUCCESS = "Goal marked complete and archived."

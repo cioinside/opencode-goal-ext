@@ -114,6 +114,10 @@ function createRuntimeState() {
     pendingCommandTurns: new Map(),
     activeCommandTurns: new Map(),
     commandOutputs: new WeakMap(),
+    // Plain-text `/goal ...` command results from chat.message, keyed by
+    // user message id. experimental.chat.messages.transform swaps the staged
+    // replacement parts into the request right before the provider sees it.
+    plainTextCommandResults: new Map(),
     ownedPluginMessages: new Map(),
     suppressedCommandAssistants: new Map(),
     ledgerSink: null,

@@ -6928,6 +6928,25 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       output.system = systemBlocks
     },
 
+    // Plain-text `/goal ...` finalisation. chat.message cannot directly mutate
+    // the model-bound messages array because opencode freezes the output for
+    // transport; staging replacement parts in `runtime.plainTextCommandResults`
+    // keyed by user message id and applying them here lets the plugin rewrite
+    // the user message right before the provider sees it. Each staged entry is
+    // deleted on consumption so the transform is a no-op for unrelated turns.
+    "experimental.chat.messages.transform": async (input, output) => {
+      if (!output || !Array.isArray(output.messages)) return
+      const staged = currentRuntime().plainTextCommandResults
+      if (!staged || staged.size === 0) return
+      for (const message of output.messages) {
+        if (!message || message.info?.role !== "user") continue
+        const stagedEntry = staged.get(message.info.id)
+        if (!stagedEntry) continue
+        message.parts = stagedEntry.parts
+        staged.delete(message.info.id)
+      }
+    },
+
     "experimental.session.compacting": async (input, output) => {
       if (!input?.sessionID || !output) return
       const loadResult = await ensureSessionLoaded(input.sessionID)

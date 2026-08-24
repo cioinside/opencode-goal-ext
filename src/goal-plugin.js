@@ -5127,7 +5127,111 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       }
       const text = getText(message.parts)
       const commandPrefix = `/${commandName}`
-      if (text === commandPrefix || text.startsWith(`${commandPrefix} `)) return
+      const isPlainCommand = text === commandPrefix || text.startsWith(`${commandPrefix} `)
+
+      // Plain-text `/goal ...` arriving without a slash-command boundary
+      // (web UI / HTTP API). commandTurn is null because command.execute.before
+      // did not fire for these messages. We process them here, stage the
+      // replacement parts, and let experimental.chat.messages.transform swap
+      // them in before the provider sees the user message.
+      if (isPlainCommand && !commandTurn && currentMessageID) {
+        const args = text.slice(commandPrefix.length).trim()
+        if (currentRuntime().disposed) return
+        if (loadResult.kind === "passive") {
+          // Another process owns this session shard — same response shape
+          // as the slash path so the model sees a consistent envelope.
+          const passiveText = sessionOwnedElsewhereMessage(commandName, true, loadResult.reason)
+          runtime.plainTextCommandResults.set(currentMessageID, {
+            parts: [
+              pluginMarkedTextPart({ parts: [{ type: "text" }] }, "command"),
+            ],
+            text: passiveText,
+            startsWork: false,
+            preserveFiles: false,
+          })
+          // Synthesize a marked command part that mirrors what command.execute.before
+          // would have produced so chat.message's command-turn tracking stays
+          // consistent with the slash path.
+          const markedPart = {
+            type: "text",
+            text: passiveText,
+            synthetic: true,
+            metadata: {
+              "opencode-goal-plugin": { kind: "command", id: currentMessageID, policy: "control", passive: true },
+            },
+          }
+          runtime.plainTextCommandResults.set(currentMessageID, {
+            parts: [markedPart],
+            text: passiveText,
+            startsWork: false,
+            preserveFiles: false,
+          })
+          return
+        }
+        try {
+          const result = await executePlainTextGoalCommand(sessionID, args)
+          const routedText = result.startsWork ? String(result.text) : frameControlCommandText(result.text)
+          const markedPart = {
+            type: "text",
+            text: routedText,
+            synthetic: true,
+            metadata: {
+              "opencode-goal-plugin": {
+                kind: "command",
+                id: currentMessageID,
+                policy: result.startsWork ? "work" : "control",
+              },
+            },
+          }
+          const newParts = result.preserveFiles
+            ? [
+                markedPart,
+                ...(message.parts || []).filter((part) => part?.type === "file"),
+              ]
+            : [markedPart]
+          runtime.plainTextCommandResults.set(currentMessageID, {
+            parts: newParts,
+            text: routedText,
+            startsWork: Boolean(result.startsWork),
+            preserveFiles: Boolean(result.preserveFiles),
+          })
+          // Mirror the slash path: track this turn as a plugin-owned command so
+          // tool.execute.before rejects tool calls for this turn (no tool calls
+          // while reporting a control command result).
+          runtime.activeCommandTurns.set(sessionID, {
+            id: currentMessageID,
+            policy: markedPart.metadata["opencode-goal-plugin"].policy,
+            startedAt: Date.now(),
+            messageID: currentMessageID,
+          })
+          runtime.ownedPluginMessages.set(currentMessageID, markedPart.metadata["opencode-goal-plugin"])
+        } catch (err) {
+          // Plugin-side failure: stage an error envelope so the user sees the
+          // failure rather than a silent skip. Falls back to a plain text part
+          // if envelope construction itself fails.
+          const errText = `/${commandName} failed: ${err && err.message ? err.message : String(err)}`
+          const errPart = {
+            type: "text",
+            text: frameControlCommandText(errText),
+            synthetic: true,
+            metadata: {
+              "opencode-goal-plugin": {
+                kind: "command",
+                id: currentMessageID,
+                policy: "control",
+              },
+            },
+          }
+          runtime.plainTextCommandResults.set(currentMessageID, {
+            parts: [errPart],
+            text: errText,
+            startsWork: false,
+            preserveFiles: false,
+          })
+        }
+        return
+      }
+      if (isPlainCommand) return
 
       const goal = goalStates.get(sessionID)
       if (!goal || goal.stopped) return

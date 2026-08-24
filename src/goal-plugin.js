@@ -3938,6 +3938,384 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
   if (pluginOptions.completionAudit && pluginOptions.registerAgents === false) {
     throw new TypeError("completionAudit requires registerAgents to remain enabled")
   }
+
+  // Parse the first whitespace-separated token from a goal-command argument
+  // string. Returns { subcommand, rest } where subcommand is lowercase or
+  // null when args is empty / contains no leading subcommand. Used by both
+  // the slash-command path and the plain-text `/goal ...` path (web UI /
+  // HTTP API) so subcommand handling stays in one place.
+  function parseGoalSubcommand(args) {
+    const trimmed = typeof args === "string" ? args.trim() : ""
+    if (!trimmed) return { subcommand: null, rest: "" }
+    const match = trimmed.match(/^(\S+)(?:\s+([\s\S]*))?$/)
+    if (!match) return { subcommand: trimmed.toLowerCase(), rest: "" }
+    return { subcommand: match[1].toLowerCase(), rest: (match[2] || "").trim() }
+  }
+
+  // Build and persist a fresh goal from a plain-text `/goal ...` invocation.
+  // Mirrors the goal-creation half of setGoal (the agent-tool path) but
+  // works with helpers that live in createGoalPlugin's scope, so it can be
+  // invoked from executePlainTextGoalCommand without reaching across the
+  // buildAgentToolHandlers closure.
+  async function createPlainTextGoal(sessionID, objective, kind /* 'set' | 'add' */) {
+    const trimmed = typeof objective === "string" ? objective.trim() : ""
+    if (!trimmed) {
+      return {
+        success: false,
+        error: `No objective provided. Pass a non-empty objective.`,
+      }
+    }
+    if (trimmed.length > MAX_GOAL_OBJECTIVE_LENGTH) {
+      return {
+        success: false,
+        error: `Invalid objective: must be ${MAX_GOAL_OBJECTIVE_LENGTH} characters or fewer.`,
+      }
+    }
+    const options = normalizeOptions(defaultGoalOptions)
+    const goal = buildGoalState(
+      sessionID,
+      trimmed,
+      options,
+      { successCriteria: "", constraints: "", mode: "normal" },
+      "Goal set.",
+    )
+    pushHistory(
+      goal,
+      "set",
+      `Goal created via plain-text /goal (${kind}) with limits: ${options.maxTurns} auto-continues, ${Math.round(options.maxDurationMs / 1000)}s, ${options.maxTokens.toLocaleString()} context tokens.`,
+    )
+    const replacedGoal = goalStates.get(sessionID)
+    sessionOrdered.delete(sessionID)
+    cleanupGoal(sessionID)
+    lastGoalResults.delete(sessionID)
+    registerSessionGoal(goal)
+    focusGoal(sessionID, goal)
+    await persist(sessionID)
+    announceLifecycle(sessionID, replacedGoal ? "Goal replaced and active." : "Goal active.", {
+      goal,
+      transition: replacedGoal ? "replaced-active" : "active",
+      expectedState: "active",
+    })
+    return { success: true, goal }
+  }
+
+  // Plain-text `/goal ...` executor. Mirrors the routing in
+  // command.execute.before but returns a structured result instead of mutating
+  // an `output.parts` array, so the parts can be staged for
+  // experimental.chat.messages.transform to inject after the chat.message hook
+  // has already fired. Limitation: advanced flags (--max-turns, --success,
+  // --constraints, --sequence) are intentionally rejected with a helpful
+  // message because they require the full slash-command parser; users on the
+  // web/HTTP path can fall back to /goal <condition> for plain objectives.
+  //
+  // Returns { text, startsWork, preserveFiles } where:
+  //   text          - the message body the model should see in place of the
+  //                   raw `/goal ...` user text (already wrapped in the
+  //                   <goal_command_control> envelope unless startsWork=true)
+  //   startsWork    - true when the command resumes a paused goal; the
+  //                   envelope wrapper is skipped so the model treats the
+  //                   message as a fresh user instruction
+  //   preserveFiles - true when file attachments on the original message
+  //                   should be kept in the rewritten parts
+  async function executePlainTextGoalCommand(sessionID, args) {
+    const trimmedArgs = typeof args === "string" ? args.trim() : ""
+    const { subcommand, rest } = parseGoalSubcommand(trimmedArgs)
+
+    const plainTextUnsupported = () => ({
+      text: [
+        `Plain-text \`/${commandName} ${subcommand || ""}\` is not supported here.`,
+        `Use the \`/${commandName}\` slash command (TUI) or the goal_set tool for this action.`,
+        `Supported plain-text subcommands: set (<objective>), status, history, list, pause, resume, clear.`,
+      ].join("\n"),
+      startsWork: false,
+      preserveFiles: false,
+    })
+
+    const goal = goalStates.get(sessionID)
+    const lastResult = lastGoalResults.get(sessionID)
+
+    // Known subcommands that take a leading keyword. Anything else is treated
+    // as the bare condition: `/goal fix the login flow` creates a goal with
+    // objective "fix the login flow" rather than failing on an unknown
+    // subcommand. This matches the slash-command behaviour where the leading
+    // `/goal` is followed by an arbitrary objective string.
+    const KNOWN_SUBCOMMANDS = new Set([
+      "status",
+      "history",
+      "list",
+      "pause",
+      "resume",
+      "clear",
+      "stop",
+      "off",
+      "reset",
+      "none",
+      "cancel",
+      "set",
+      "add",
+      "edit",
+      "sequence",
+      "sisyphus",
+    ])
+
+    if (!subcommand) {
+      return {
+        text: goal
+          ? formatStatus(goal, commandName, completionAuditLabel)
+          : lastResult
+            ? formatGoalResult(lastResult)
+            : `No active goal. Set one with \`/${commandName} <condition>\`.`,
+        startsWork: false,
+        preserveFiles: false,
+      }
+    }
+
+    if (!KNOWN_SUBCOMMANDS.has(subcommand)) {
+      // Treat the whole trimmed args as a bare objective.
+      const objective = stripWrappingQuotes(trimmedArgs)
+      if (!objective) {
+        return {
+          text: `No objective provided. Use \`/${commandName} <condition>\`.`,
+          startsWork: false,
+          preserveFiles: false,
+        }
+      }
+      if (/--/.test(objective)) {
+        return plainTextUnsupported()
+      }
+      const created = await createPlainTextGoal(sessionID, objective, "set")
+      return {
+        text: created.success ? `Goal set: ${escapeGoalText(objective)}` : created.error,
+        startsWork: created.success,
+        preserveFiles: false,
+      }
+    }
+
+    if (subcommand === "status") {
+      return {
+        text: goal
+          ? formatStatus(goal, commandName, completionAuditLabel)
+          : lastResult
+            ? formatGoalResult(lastResult)
+            : `No active goal. Set one with \`/${commandName} <condition>\`.`,
+        startsWork: false,
+        preserveFiles: false,
+      }
+    }
+
+    if (subcommand === "history") {
+      return {
+        text: goal
+          ? [
+              `Goal history for: ${goal.condition}`,
+              "",
+              `Latest checkpoint: ${goal.lastCheckpoint?.summary || "none yet"}`,
+              "",
+              formatHistory(goal.history),
+            ].join("\n")
+          : lastResult
+            ? [
+                `Last goal history for: ${lastResult.condition}`,
+                "",
+                `Latest checkpoint: ${lastResult.lastCheckpoint?.summary || "no recorded"}`,
+                "",
+                formatHistory(lastResult.history),
+              ].join("\n")
+            : `No goal history recorded yet. Set a goal with \`/${commandName} <condition>\`.`,
+        startsWork: false,
+        preserveFiles: false,
+      }
+    }
+
+    if (subcommand === "list") {
+      return {
+        text: formatGoalList(sessionID, commandName),
+        startsWork: false,
+        preserveFiles: false,
+      }
+    }
+
+    if (subcommand === "pause") {
+      if (!goal) {
+        return {
+          text: `No active goal. Set one with \`/${commandName} <condition>\`.`,
+          startsWork: false,
+          preserveFiles: false,
+        }
+      }
+      if (goal.stopped && goal.stopReason === "paused") {
+        return { text: "Goal is already paused.", startsWork: false, preserveFiles: false }
+      }
+      currentRuntime().continuationControllers.get(sessionID)?.abort()
+      goal.stopped = true
+      goal.stopReason = "paused"
+      goal.lastStatus = "Goal paused."
+      goal.continuationClaim = null
+      activeContinues.delete(sessionID)
+      pushHistory(goal, "paused", "User paused the active goal (plain-text /goal).")
+      await persist(sessionID)
+      announceLifecycle(sessionID, "Goal paused.", {
+        goal,
+        transition: "paused",
+        reason: goal.stopReason,
+        expectedState: "paused",
+        expectedStopReason: "paused",
+      })
+      await abortAcceptedContinuation(sessionID)
+      return {
+        text: `Goal paused: ${goal.condition}`,
+        startsWork: false,
+        preserveFiles: false,
+      }
+    }
+
+    if (subcommand === "resume") {
+      if (!goal) {
+        return {
+          text: `No active goal. Set one with \`/${commandName} <condition>\`.`,
+          startsWork: false,
+          preserveFiles: false,
+        }
+      }
+      if (!goal.stopped) {
+        return { text: "Goal is already running.", startsWork: false, preserveFiles: false }
+      }
+      resetGoalBudget(goal)
+      focusGoal(sessionID, goal)
+      goal.stopped = false
+      goal.stopReason = ""
+      goal.blockedReason = ""
+      goal.lastStatus = "Goal resumed with a fresh local budget."
+      pushHistory(goal, "resumed", "User resumed the goal (plain-text /goal).")
+      await persist(sessionID)
+      announceLifecycle(sessionID, "Goal resumed with fresh limits.", {
+        goal,
+        transition: "resumed",
+        expectedState: "active",
+      })
+      return {
+        text: `Goal resumed with fresh limits: ${goal.condition}`,
+        startsWork: true,
+        preserveFiles: false,
+      }
+    }
+
+    if (subcommand === "clear" || CLEAR_COMMANDS.has(subcommand)) {
+      const goals = listSessionGoals(sessionID)
+      const clearedGoal = goal || goals[0] || null
+      const hadState = goals.length > 0 || lastGoalResults.has(sessionID)
+      const ledgerDurable =
+        goals.length > 0 &&
+        goals.map((goal) => pushHistory(goal, "cleared", "User cleared the goal (plain-text /goal).")).every(Boolean)
+      sessionOrdered.delete(sessionID)
+      sessionGoals.delete(sessionID)
+      cleanupGoal(sessionID)
+      lastGoalResults.delete(sessionID)
+      const durable = await persistTerminalState(sessionID, "clear", ledgerDurable)
+      const clearStillCurrent = !goalStates.has(sessionID) && listSessionGoals(sessionID).length === 0
+      if (hadState && clearStillCurrent) {
+        announceLifecycle(sessionID, durable === false
+          ? "Goal cleared in memory, but storage failed; it may reappear after restart."
+          : "Goal cleared.", {
+          goal: clearedGoal,
+          transition: durable === false ? "clear-persistence-failed" : "cleared",
+          requireCurrent: false,
+        })
+      }
+      return {
+        text: !clearStillCurrent
+          ? "Clear persistence finished after goal state changed; current state was left untouched."
+          : durable === false
+            ? "Goal cleared in memory, but terminal state could not be persisted. It may reappear after restart."
+            : "Goal cleared.",
+        startsWork: false,
+        preserveFiles: false,
+      }
+    }
+
+    if (subcommand === "set" || subcommand === "add") {
+      const objective = stripWrappingQuotes(rest)
+      if (!objective) {
+        return {
+          text: `No objective provided. Use \`/${commandName} ${subcommand} <objective>\`.`,
+          startsWork: false,
+          preserveFiles: false,
+        }
+      }
+      if (/--/.test(objective)) {
+        return plainTextUnsupported()
+      }
+      const result = await createPlainTextGoal(sessionID, objective, subcommand)
+      return {
+        text: result.success ? `Goal ${subcommand === "add" ? "added" : "set"}: ${escapeGoalText(objective)}` : result.error,
+        startsWork: result.success,
+        preserveFiles: false,
+      }
+    }
+
+    if (subcommand === "edit") {
+      const newObjective = stripWrappingQuotes(rest)
+      if (!goal) {
+        return {
+          text: `No active goal to edit. Set one with \`/${commandName} edit <new objective>\`.`,
+          startsWork: false,
+          preserveFiles: false,
+        }
+      }
+      if (!newObjective) {
+        return {
+          text: `No new objective provided. Use \`/${commandName} edit <new objective>\`.`,
+          startsWork: false,
+          preserveFiles: false,
+        }
+      }
+      if (newObjective.length > MAX_GOAL_OBJECTIVE_LENGTH) {
+        return {
+          text: `Goal objective must be ${MAX_GOAL_OBJECTIVE_LENGTH} characters or fewer.`,
+          startsWork: false,
+          preserveFiles: false,
+        }
+      }
+      goal.condition = newObjective
+      goal.stopped = false
+      goal.stopReason = ""
+      goal.blockedReason = ""
+      goal.budgetWrapupSent = false
+      goal.noProgressTurns = 0
+      goal.noToolCallTurns = 0
+      goal.formatFailures = 0
+      goal.continuationClaim = null
+      goal.lastStatus = "Goal objective updated."
+      pushHistory(goal, "edited", `Objective updated to: ${summarizeText(newObjective, 400)}`)
+      await persist(sessionID)
+      announceLifecycle(sessionID, "Goal updated and active.", {
+        goal,
+        transition: "updated-active",
+        expectedState: "active",
+      })
+      return {
+        text: [
+          `Goal objective updated: ${goal.condition}`,
+          "",
+          `Budgets and history are preserved. Run \`/${commandName} resume\` for a fresh budget window, or \`/${commandName} status\` to review.`,
+        ].join("\n"),
+        startsWork: true,
+        preserveFiles: false,
+      }
+    }
+
+    if (subcommand === "sequence" || subcommand === "sisyphus") {
+      return plainTextUnsupported()
+    }
+
+    // Unknown subcommand: surface a soft error so the model can correct.
+    return {
+      text: `Unknown \`/${commandName}\` subcommand: \`${subcommand}\`. Supported plain-text subcommands: set, edit, status, history, list, pause, resume, clear.`,
+      startsWork: false,
+      preserveFiles: false,
+    }
+  }
+
   // PluginInput currently supplies the legacy generated SDK client, while
   // consumers embedding the plugin may provide the flattened v2 client. Keep
   // the host-native legacy shape as the default and allow explicit flat mode;

@@ -1,31 +1,33 @@
 # Changelog
 
-## 0.8.2-ext.1 (2026-08-25) — opencode-goal-ext
-
-Forked from [opencode-goal-plugin v0.8.2](https://github.com/willytop8/OpenCode-goal-plugin). This release adds plain-text `/goal ...` command support so the goal workflow is reachable from OpenCode's HTTP API and web UI, not only from the TUI slash-command path.
+## 0.8.2-ext.2 (2026-08-25) — opencode-goal-ext
 
 ### Added
 
-- Plain-text `/goal <objective>` handling for HTTP API / web UI users.
-- `parseGoalSubcommand`, `executePlainTextGoalCommand`, `createPlainTextGoal` helpers at the top of `createGoalPlugin`.
-- `plainTextCommandResults: new Map()` field in `createRuntimeState` to stage replacement parts by user message id.
-- Plain-text routing in the `chat.message` hook — detects `isPlainCommand && !commandTurn && currentMessageID` and routes through the new executor.
-- `experimental.chat.messages.transform` hook to consume staged parts by `message.info.id` and replace `message.parts` in place.
-- `scripts/smoke-plain-text-command.mjs` with 7 scenarios (set, status, pause, resume, advanced-flag rejection, clear, lifecycle).
-- `npm run smoke:plain-text` script.
-- `package.json` keywords: `plain-text`, `http-api`, `web-ui`.
-- `package.json` upstream field pointing at the original project for attribution.
+- `goal.notes: string[]` field on the goal state. Records short snippets (decisions, clarifications, answers to questions) the model must keep in mind across turns and after compaction.
+- `goal_note` (canonical) and `note_goal` (legacy) agent tools — append a note to the active goal. Notes persist to `state.json` and re-appear in the system prompt of every subsequent turn via a new `<goal_notes>` block.
+- Plain-text `/goal note <text>` subcommand for HTTP API / web UI users (the `/goal` plain-text path from 0.8.2-ext.1). Mirrors the agent tool but returns the staged control envelope.
+- `goal_status` output now lists user notes (count and entries) so they are visible to anyone reading the status.
+- Smoke scenario 5 (`/goal note` adds and status reflects) and scenario 6 (`/goal note` without text rejected).
+- Unit tests for `appendGoalNote` (happy path, empty/oversize/quota rejections), `buildGoalBlock` with notes, and `formatStatus` with notes.
 
 ### Changed
 
-- `buildGoalState` moved to module scope (above `createGoalPlugin`) so the plain-text helpers can reach it without crossing the `buildAgentToolHandlers` closure boundary.
+- `buildGoalState` accepts optional `meta.notes` (already-clipped array of strings).
+- `normalizePersistedGoal` re-hydrates `notes` from state.json (clipped to `MAX_GOAL_NOTES` entries, each capped at `MAX_GOAL_NOTE_LENGTH` characters).
+- `KNOWN_SUBCOMMANDS` for the plain-text path now includes `note`.
 
-### Fixed
+### Constants
 
-- Plain-text path does NOT set `runtime.activeCommandTurns`. The slash-command path retires it via `retireCompletedCommandTurnOnIdle`; the plain-text path has no matching retire hook, so leaving it set would block tool calls for every subsequent turn until the session is restarted.
+- `MAX_GOAL_NOTE_LENGTH = 500` — per-note character cap.
+- `MAX_GOAL_NOTES = 10` — total notes per goal. Reaching it surfaces a clear error so the user knows to remove one first.
 
 ### Verified
 
-- 394/394 unit tests pass.
-- `npm run smoke`, `smoke:plain-text`, `smoke:packed-host`, `smoke:packed-tools`, `verify` all green.
-- End-to-end on live OpenCode 1.18.22 (PID 1761558): `POST /session/{id}/message` with `{"parts":[{"type":"text","text":"/goal ..."}]}` creates an active goal, persists it to `state.json`, model treats the routed text as a fresh user instruction, and `POST /goal status` returns the full status block.
+- 398/398 unit tests pass.
+- `npm run smoke:plain-text` passes (9 scenarios).
+- Tarball deploys to all 6 opencode caches; live server (PID 1770038) reloads cleanly.
+
+## 0.8.2-ext.1 (2026-08-25) — opencode-goal-ext
+
+Forked from [opencode-goal-plugin v0.8.2](https://github.com/willytop8/OpenCode-goal-plugin). Added plain-text `/goal ...` command support for HTTP API / web UI; see [README.md](README.md) and git history `0c8b344..3a219eb` for details.

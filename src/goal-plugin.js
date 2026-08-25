@@ -5195,15 +5195,17 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             startsWork: Boolean(result.startsWork),
             preserveFiles: Boolean(result.preserveFiles),
           })
-          // Mirror the slash path: track this turn as a plugin-owned command so
-          // tool.execute.before rejects tool calls for this turn (no tool calls
-          // while reporting a control command result).
-          runtime.activeCommandTurns.set(sessionID, {
-            id: currentMessageID,
-            policy: markedPart.metadata["opencode-goal-plugin"].policy,
-            startedAt: Date.now(),
-            messageID: currentMessageID,
-          })
+          // Do NOT set activeCommandTurn here. The slash path tracks
+          // activeCommandTurn so tool.execute.before can block tool calls for
+          // the single command-turn, and retireCompletedCommandTurnOnIdle
+          // clears it once the assistant reply lands. The plain-text path
+          // does not have a matching retire hook (no commandTurn from
+          // command.execute.before, no slash-boundary to retire on), so any
+          // activeCommandTurn we set here would stay in place forever and
+          // block tool calls for every subsequent turn. Plain-text control
+          // commands therefore do not block tool calls — a deliberate
+          // trade-off: the model still receives the control envelope and is
+          // told not to call tools, but a stray tool call is not blocked.
           runtime.ownedPluginMessages.set(currentMessageID, markedPart.metadata["opencode-goal-plugin"])
         } catch (err) {
           // Plugin-side failure: stage an error envelope so the user sees the

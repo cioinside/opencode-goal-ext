@@ -7254,8 +7254,11 @@ export default {
 
 export const testInternals = {
   commandTurnTtlMs: COMMAND_TURN_TTL_MS,
+  maxGoalNoteLength: MAX_GOAL_NOTE_LENGTH,
+  maxGoalNotes: MAX_GOAL_NOTES,
   activeGoal,
   agentToolSessionID,
+  appendGoalNote,
   buildAgentToolHandlers,
   buildAgentTools,
   serializeCompletionClaim,

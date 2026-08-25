@@ -3496,6 +3496,36 @@ function buildAgentToolHandlers({
     return messages.join(" ")
   }
 
+  async function appendNote(sessionID, args = {}) {
+    const goal = goalStates.get(sessionID)
+    if (!goal) {
+      return {
+        ok: false,
+        error: "No active goal for this session.",
+        notes: [],
+      }
+    }
+    const text = typeof args.text === "string" ? args.text : ""
+    const result = appendGoalNote(goal, text)
+    if (!result.ok) {
+      return {
+        ok: false,
+        error: result.error,
+        notes: Array.isArray(goal.notes) ? [...goal.notes] : [],
+      }
+    }
+    pushHistory(goal, "note-added", `Note added (${goal.notes.length}/${MAX_GOAL_NOTES}).`)
+    const durable = await persist(sessionID)
+    if (durable === false) {
+      return {
+        ok: false,
+        error: "Note added in memory, but state could not be persisted. It may be lost after restart.",
+        notes: Array.isArray(goal.notes) ? [...goal.notes] : [],
+      }
+    }
+    return { ok: true, notes: [...goal.notes] }
+  }
+
   async function clearGoal(sessionID) {
     // Mirror `/goal clear`: drop the ordered flag, ALL backgrounded goals, and the
     // focused goal + result. Without sessionGoals.delete, background goals added via
@@ -3530,7 +3560,7 @@ function buildAgentToolHandlers({
       : "Goal cleared."
   }
 
-  return { getGoal, getGoalHistory, setGoal, updateGoal, clearGoal }
+  return { getGoal, getGoalHistory, setGoal, updateGoal, appendNote, clearGoal }
 }
 
 function agentToolSessionID(ctx) {
@@ -3671,6 +3701,25 @@ function buildAgentTools(
       }
       return goalToolSuccess(message)
     },
+    note: async (sessionID, args) => {
+      if (typeof args.text !== "string" || !args.text.trim()) {
+        return goalToolFailure("invalid_note", "Note text must be a non-empty string.")
+      }
+      if (args.text.length > MAX_GOAL_NOTE_LENGTH) {
+        return goalToolFailure(
+          "note_too_long",
+          `Note exceeds ${MAX_GOAL_NOTE_LENGTH} characters; shorten or split.`,
+        )
+      }
+      const result = await handlers.appendNote(sessionID, args)
+      if (!result.ok) {
+        return goalToolFailure("note_rejected", result.error)
+      }
+      return goalToolSuccess({
+        message: `Note added (${result.notes.length}/${MAX_GOAL_NOTES}).`,
+        notes: result.notes,
+      })
+    },
   }
   return {
     goal_status: toolHelper({
@@ -3709,6 +3758,12 @@ function buildAgentTools(
         canonicalHandlers.update(sessionID, { status: "blocked", blocker: args.blocker }),
       ),
     }),
+    goal_note: toolHelper({
+      description:
+        "Record a short note (decision, clarification, answer to a question) so the goal system keeps it in mind across subsequent turns and after compaction. Use this when the user provides information that should steer the goal without rewriting the objective.",
+      args: { text: schema.string() },
+      execute: canonicalRun("note", canonicalHandlers.note),
+    }),
     goal_complete: toolHelper({
       description: "Submit structured completion evidence. A configured auditor must approve it; otherwise this remains a self-authored evidence claim.",
       args: {
@@ -3734,6 +3789,12 @@ function buildAgentTools(
         "Get the status of the current goal for this session (objective, budget usage, last checkpoint).",
       args: {},
       execute: run((sessionID) => handlers.getGoal(sessionID)),
+    }),
+    note_goal: toolHelper({
+      description:
+        "Record a short note (decision, clarification, answer to a question) so the goal system keeps it in mind across subsequent turns and after compaction. The note is appended to the goal state and surfaced in the system prompt of every subsequent turn.",
+      args: { text: schema.string() },
+      execute: run((sessionID, args) => handlers.appendNote(sessionID, args)),
     }),
     get_goal_history: toolHelper({
       description: "Get the lifecycle history and latest checkpoint of the current goal for this session.",

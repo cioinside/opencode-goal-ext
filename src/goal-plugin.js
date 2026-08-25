@@ -528,6 +528,37 @@ function pushHistory(goal, type, detail, timestamp = Date.now()) {
   return emitLedgerEvent(goal, entry.type, entry.detail, entry.timestamp)
 }
 
+// Append a user note (or agent note, for self-reflection) to the goal.
+// Notes are durable: they persist in state.json and re-appear in the system
+// prompt of every subsequent turn via buildGoalBlock. This is the place to
+// record answers to clarifying questions, decisions made mid-flight, and any
+// other short-lived context the model must not lose across compaction.
+//
+// Returns { ok, error? }. ok=false means the note was rejected (empty,
+// oversize, or quota reached); the goal state is not mutated in that case.
+function appendGoalNote(goal, rawText) {
+  if (typeof rawText !== "string") {
+    return { ok: false, error: "Note text must be a string." }
+  }
+  const trimmed = rawText.trim()
+  if (!trimmed) return { ok: false, error: "Note text must be non-empty." }
+  if (trimmed.length > MAX_GOAL_NOTE_LENGTH) {
+    return {
+      ok: false,
+      error: `Note exceeds ${MAX_GOAL_NOTE_LENGTH} characters; shorten or split.`,
+    }
+  }
+  const notes = Array.isArray(goal.notes) ? goal.notes : []
+  if (notes.length >= MAX_GOAL_NOTES) {
+    return {
+      ok: false,
+      error: `Goal already has ${MAX_GOAL_NOTES} notes (the maximum); remove one before adding more.`,
+    }
+  }
+  goal.notes = [...notes, trimmed]
+  return { ok: true }
+}
+
 // Synchronous append keeps lifecycle events ordered and durable without
 // unawaited promises leaking past teardown. Owner-only perms mirror the state
 // file. Failures are reported to the caller, not thrown.
@@ -1427,6 +1458,12 @@ function normalizePersistedGoal(rawGoal) {
     condition: rawGoal.condition.trim(),
     successCriteria: typeof rawGoal.successCriteria === "string" ? rawGoal.successCriteria : "",
     constraints: typeof rawGoal.constraints === "string" ? rawGoal.constraints : "",
+    notes: Array.isArray(rawGoal.notes)
+      ? rawGoal.notes
+          .filter((entry) => typeof entry === "string" && entry.trim())
+          .map((entry) => entry.trim().slice(0, MAX_GOAL_NOTE_LENGTH))
+          .slice(-MAX_GOAL_NOTES)
+      : [],
     mode: normalizeMode(rawGoal.mode) || "normal",
     sessionID: rawGoal.sessionID.trim(),
     turnCount: toNonNegativeInteger(rawGoal.turnCount),

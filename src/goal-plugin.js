@@ -4168,7 +4168,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       text: [
         `Plain-text \`/${commandName} ${subcommand || ""}\` is not supported here.`,
         `Use the \`/${commandName}\` slash command (TUI) or the goal_set tool for this action.`,
-        `Supported plain-text subcommands: set (<objective>), status, history, list, pause, resume, clear.`,
+        `Supported plain-text subcommands: set (<objective>), note (<text>), status, history, list, pause, resume, clear.`,
       ].join("\n"),
       startsWork: false,
       preserveFiles: false,
@@ -4197,6 +4197,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       "set",
       "add",
       "edit",
+      "note",
       "sequence",
       "sisyphus",
     ])
@@ -4273,6 +4274,42 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
     if (subcommand === "list") {
       return {
         text: formatGoalList(sessionID, commandName),
+        startsWork: false,
+        preserveFiles: false,
+      }
+    }
+
+    if (subcommand === "note") {
+      if (!goal) {
+        return {
+          text: `No active goal to annotate. Set one with \`/${commandName} <condition>\` first.`,
+          startsWork: false,
+          preserveFiles: false,
+        }
+      }
+      const noteText = stripWrappingQuotes(rest)
+      if (!noteText) {
+        return {
+          text: `No note text provided. Use \`/${commandName} note <text>\`.`,
+          startsWork: false,
+          preserveFiles: false,
+        }
+      }
+      const result = appendGoalNote(goal, noteText)
+      if (!result.ok) {
+        return { text: result.error, startsWork: false, preserveFiles: false }
+      }
+      pushHistory(
+        goal,
+        "note-added",
+        `Note added via plain-text /goal (${goal.notes.length}/${MAX_GOAL_NOTES}).`,
+      )
+      const durable = await persist(sessionID)
+      const noteCount = goal.notes.length
+      return {
+        text: durable === false
+          ? `Note added in memory (${noteCount}/${MAX_GOAL_NOTES}), but state could not be persisted. It may be lost after restart.`
+          : `Note added (${noteCount}/${MAX_GOAL_NOTES}). The note will appear in the system prompt of every subsequent turn.`,
         startsWork: false,
         preserveFiles: false,
       }

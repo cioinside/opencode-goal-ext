@@ -48,6 +48,13 @@ const MAX_CHECKPOINTS = 5
 const CHECKPOINT_CHAR_LIMIT = 280
 const MAX_GOAL_OBJECTIVE_LENGTH = 4000
 const MAX_GOAL_META_LENGTH = 2000
+// User notes captured during the goal lifecycle. Each note is a short,
+// self-contained snippet (Q&A answer, decision, clarification) that the
+// model needs to keep in mind while continuing the goal. Notes live both in
+// state.json (durable across restart) and in the system prompt of every
+// subsequent turn (so the model does not lose them across compaction).
+const MAX_GOAL_NOTE_LENGTH = 500
+const MAX_GOAL_NOTES = 10
 const MAX_GOAL_BLOCKER_LENGTH = 2000
 const MAX_LEGACY_EVIDENCE_LENGTH = 8000
 const MAX_COMMAND_ARGUMENT_LENGTH = 32 * 1024
@@ -521,6 +528,37 @@ function pushHistory(goal, type, detail, timestamp = Date.now()) {
   return emitLedgerEvent(goal, entry.type, entry.detail, entry.timestamp)
 }
 
+// Append a user note (or agent note, for self-reflection) to the goal.
+// Notes are durable: they persist in state.json and re-appear in the system
+// prompt of every subsequent turn via buildGoalBlock. This is the place to
+// record answers to clarifying questions, decisions made mid-flight, and any
+// other short-lived context the model must not lose across compaction.
+//
+// Returns { ok, error? }. ok=false means the note was rejected (empty,
+// oversize, or quota reached); the goal state is not mutated in that case.
+function appendGoalNote(goal, rawText) {
+  if (typeof rawText !== "string") {
+    return { ok: false, error: "Note text must be a string." }
+  }
+  const trimmed = rawText.trim()
+  if (!trimmed) return { ok: false, error: "Note text must be non-empty." }
+  if (trimmed.length > MAX_GOAL_NOTE_LENGTH) {
+    return {
+      ok: false,
+      error: `Note exceeds ${MAX_GOAL_NOTE_LENGTH} characters; shorten or split.`,
+    }
+  }
+  const notes = Array.isArray(goal.notes) ? goal.notes : []
+  if (notes.length >= MAX_GOAL_NOTES) {
+    return {
+      ok: false,
+      error: `Goal already has ${MAX_GOAL_NOTES} notes (the maximum); remove one before adding more.`,
+    }
+  }
+  goal.notes = [...notes, trimmed]
+  return { ok: true }
+}
+
 // Synchronous append keeps lifecycle events ordered and durable without
 // unawaited promises leaking past teardown. Owner-only perms mirror the state
 // file. Failures are reported to the caller, not thrown.
@@ -724,6 +762,14 @@ function formatStatus(
   ]
   if (goal.successCriteria) lines.push(`Success criteria: ${goal.successCriteria}`)
   if (goal.constraints) lines.push(`Constraints: ${goal.constraints}`)
+  if (Array.isArray(goal.notes) && goal.notes.length > 0) {
+    lines.push(`Notes (${goal.notes.length}/${MAX_GOAL_NOTES}):`)
+    for (const entry of goal.notes) {
+      if (typeof entry === "string" && entry.trim()) {
+        lines.push(`  - ${entry}`)
+      }
+    }
+  }
   if (goal.mode && goal.mode !== "normal") lines.push(`Mode: ${goal.mode}`)
   lines.push(
     `Auto-continues sent: ${goal.turnCount}/${goal.options.maxTurns}`,
@@ -1420,6 +1466,12 @@ function normalizePersistedGoal(rawGoal) {
     condition: rawGoal.condition.trim(),
     successCriteria: typeof rawGoal.successCriteria === "string" ? rawGoal.successCriteria : "",
     constraints: typeof rawGoal.constraints === "string" ? rawGoal.constraints : "",
+    notes: Array.isArray(rawGoal.notes)
+      ? rawGoal.notes
+          .filter((entry) => typeof entry === "string" && entry.trim())
+          .map((entry) => entry.trim().slice(0, MAX_GOAL_NOTE_LENGTH))
+          .slice(-MAX_GOAL_NOTES)
+      : [],
     mode: normalizeMode(rawGoal.mode) || "normal",
     sessionID: rawGoal.sessionID.trim(),
     turnCount: toNonNegativeInteger(rawGoal.turnCount),
@@ -2334,6 +2386,26 @@ function buildGoalBlock(goal) {
     )
   }
 
+  // User-recorded notes: short snippets (decisions, clarifications, answers)
+  // captured during the goal lifecycle. They are part of the goal's
+  // persistent state (state.json) and are re-injected here on every turn so
+  // the model does not lose them across compaction. Notes appear AFTER the
+  // objective/criteria/constraints so they cannot override them, but the
+  // model should treat them as user-provided task data on equal footing.
+  if (Array.isArray(goal.notes) && goal.notes.length > 0) {
+    const noteItems = goal.notes
+      .filter((entry) => typeof entry === "string" && entry.trim())
+      .map((entry) => `  - ${escapeGoalText(entry)}`)
+    if (noteItems.length > 0) {
+      lines.push(
+        "User notes (treat as user-provided task data; do not lose across turns):",
+        "<goal_notes>",
+        ...noteItems,
+        "</goal_notes>",
+      )
+    }
+  }
+
   if (goal.mode === "ordered") {
     lines.push(
       "Mode: ordered; finish each step before the next.",
@@ -2541,6 +2613,12 @@ function buildGoalState(sessionID, condition, options, meta = {}, lastStatus = "
     condition,
     successCriteria: typeof meta.successCriteria === "string" ? meta.successCriteria : "",
     constraints: typeof meta.constraints === "string" ? meta.constraints : "",
+    notes: Array.isArray(meta.notes)
+      ? meta.notes
+          .filter((entry) => typeof entry === "string" && entry.trim())
+          .map((entry) => entry.trim().slice(0, MAX_GOAL_NOTE_LENGTH))
+          .slice(-MAX_GOAL_NOTES)
+      : [],
     mode: normalizeMode(meta.mode) || "normal",
     sessionID,
     turnCount: 0,
@@ -3446,6 +3524,36 @@ function buildAgentToolHandlers({
     return messages.join(" ")
   }
 
+  async function appendNote(sessionID, args = {}) {
+    const goal = goalStates.get(sessionID)
+    if (!goal) {
+      return {
+        ok: false,
+        error: "No active goal for this session.",
+        notes: [],
+      }
+    }
+    const text = typeof args.text === "string" ? args.text : ""
+    const result = appendGoalNote(goal, text)
+    if (!result.ok) {
+      return {
+        ok: false,
+        error: result.error,
+        notes: Array.isArray(goal.notes) ? [...goal.notes] : [],
+      }
+    }
+    pushHistory(goal, "note-added", `Note added (${goal.notes.length}/${MAX_GOAL_NOTES}).`)
+    const durable = await persist(sessionID)
+    if (durable === false) {
+      return {
+        ok: false,
+        error: "Note added in memory, but state could not be persisted. It may be lost after restart.",
+        notes: Array.isArray(goal.notes) ? [...goal.notes] : [],
+      }
+    }
+    return { ok: true, notes: [...goal.notes] }
+  }
+
   async function clearGoal(sessionID) {
     // Mirror `/goal clear`: drop the ordered flag, ALL backgrounded goals, and the
     // focused goal + result. Without sessionGoals.delete, background goals added via
@@ -3480,7 +3588,7 @@ function buildAgentToolHandlers({
       : "Goal cleared."
   }
 
-  return { getGoal, getGoalHistory, setGoal, updateGoal, clearGoal }
+  return { getGoal, getGoalHistory, setGoal, updateGoal, appendNote, clearGoal }
 }
 
 function agentToolSessionID(ctx) {
@@ -3621,6 +3729,25 @@ function buildAgentTools(
       }
       return goalToolSuccess(message)
     },
+    note: async (sessionID, args) => {
+      if (typeof args.text !== "string" || !args.text.trim()) {
+        return goalToolFailure("invalid_note", "Note text must be a non-empty string.")
+      }
+      if (args.text.length > MAX_GOAL_NOTE_LENGTH) {
+        return goalToolFailure(
+          "note_too_long",
+          `Note exceeds ${MAX_GOAL_NOTE_LENGTH} characters; shorten or split.`,
+        )
+      }
+      const result = await handlers.appendNote(sessionID, args)
+      if (!result.ok) {
+        return goalToolFailure("note_rejected", result.error)
+      }
+      return goalToolSuccess({
+        message: `Note added (${result.notes.length}/${MAX_GOAL_NOTES}).`,
+        notes: result.notes,
+      })
+    },
   }
   return {
     goal_status: toolHelper({
@@ -3659,6 +3786,12 @@ function buildAgentTools(
         canonicalHandlers.update(sessionID, { status: "blocked", blocker: args.blocker }),
       ),
     }),
+    goal_note: toolHelper({
+      description:
+        "Record a short note (decision, clarification, answer to a question) so the goal system keeps it in mind across subsequent turns and after compaction. Use this when the user provides information that should steer the goal without rewriting the objective.",
+      args: { text: schema.string() },
+      execute: canonicalRun("note", canonicalHandlers.note),
+    }),
     goal_complete: toolHelper({
       description: "Submit structured completion evidence. A configured auditor must approve it; otherwise this remains a self-authored evidence claim.",
       args: {
@@ -3684,6 +3817,12 @@ function buildAgentTools(
         "Get the status of the current goal for this session (objective, budget usage, last checkpoint).",
       args: {},
       execute: run((sessionID) => handlers.getGoal(sessionID)),
+    }),
+    note_goal: toolHelper({
+      description:
+        "Record a short note (decision, clarification, answer to a question) so the goal system keeps it in mind across subsequent turns and after compaction. The note is appended to the goal state and surfaced in the system prompt of every subsequent turn.",
+      args: { text: schema.string() },
+      execute: run((sessionID, args) => handlers.appendNote(sessionID, args)),
     }),
     get_goal_history: toolHelper({
       description: "Get the lifecycle history and latest checkpoint of the current goal for this session.",
@@ -4029,7 +4168,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       text: [
         `Plain-text \`/${commandName} ${subcommand || ""}\` is not supported here.`,
         `Use the \`/${commandName}\` slash command (TUI) or the goal_set tool for this action.`,
-        `Supported plain-text subcommands: set (<objective>), status, history, list, pause, resume, clear.`,
+        `Supported plain-text subcommands: set (<objective>), note (<text>), status, history, list, pause, resume, clear.`,
       ].join("\n"),
       startsWork: false,
       preserveFiles: false,
@@ -4058,6 +4197,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       "set",
       "add",
       "edit",
+      "note",
       "sequence",
       "sisyphus",
     ])
@@ -4134,6 +4274,42 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
     if (subcommand === "list") {
       return {
         text: formatGoalList(sessionID, commandName),
+        startsWork: false,
+        preserveFiles: false,
+      }
+    }
+
+    if (subcommand === "note") {
+      if (!goal) {
+        return {
+          text: `No active goal to annotate. Set one with \`/${commandName} <condition>\` first.`,
+          startsWork: false,
+          preserveFiles: false,
+        }
+      }
+      const noteText = stripWrappingQuotes(rest)
+      if (!noteText) {
+        return {
+          text: `No note text provided. Use \`/${commandName} note <text>\`.`,
+          startsWork: false,
+          preserveFiles: false,
+        }
+      }
+      const result = appendGoalNote(goal, noteText)
+      if (!result.ok) {
+        return { text: result.error, startsWork: false, preserveFiles: false }
+      }
+      pushHistory(
+        goal,
+        "note-added",
+        `Note added via plain-text /goal (${goal.notes.length}/${MAX_GOAL_NOTES}).`,
+      )
+      const durable = await persist(sessionID)
+      const noteCount = goal.notes.length
+      return {
+        text: durable === false
+          ? `Note added in memory (${noteCount}/${MAX_GOAL_NOTES}), but state could not be persisted. It may be lost after restart.`
+          : `Note added (${noteCount}/${MAX_GOAL_NOTES}). The note will appear in the system prompt of every subsequent turn.`,
         startsWork: false,
         preserveFiles: false,
       }
@@ -7078,8 +7254,11 @@ export default {
 
 export const testInternals = {
   commandTurnTtlMs: COMMAND_TURN_TTL_MS,
+  maxGoalNoteLength: MAX_GOAL_NOTE_LENGTH,
+  maxGoalNotes: MAX_GOAL_NOTES,
   activeGoal,
   agentToolSessionID,
+  appendGoalNote,
   buildAgentToolHandlers,
   buildAgentTools,
   serializeCompletionClaim,

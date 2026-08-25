@@ -1,6 +1,6 @@
 {
   "name": "opencode-goal-ext",
-  "version": "0.8.2-ext.1",
+  "version": "0.8.2-ext.2",
   "description": "Fork of opencode-goal-plugin with plain-text /goal ... command support for HTTP API / web UI.",
   "type": "module",
   "main": "./src/goal-plugin.js",

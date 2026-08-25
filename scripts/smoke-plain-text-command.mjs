@@ -8,7 +8,7 @@
 // the user's persisted goal state.
 
 import assert from "node:assert/strict"
-import { GoalPlugin } from "opencode-goal-plugin"
+import { GoalPlugin } from "opencode-goal-ext"
 
 const sessionID = `smoke-plain-${Date.now()}`
 let messageCounter = 0
@@ -123,7 +123,33 @@ async function sendPlainTextCommand(text) {
   assert.match(parts[0].text, /Goal resumed/)
 }
 
-// --- Scenario 5: plain-text /goal with advanced flag is rejected ---
+// --- Scenario 5: plain-text /goal note <text> appends a user note ---
+
+{
+  const { transformOutput } = await sendPlainTextCommand(
+    "/goal note Yes, please handle both input validation and error reporting.",
+  )
+  const parts = transformOutput.messages[0].parts
+  assert.match(parts[0].text, /<goal_command_control>/)
+  assert.match(parts[0].text, /Note added/)
+  assert.match(parts[0].text, /\(1\/10\)/)
+
+  // After the note is recorded, /goal status must surface it so the user can
+  // see exactly what the goal system captured.
+  const { transformOutput: status } = await sendPlainTextCommand("/goal status")
+  assert.match(status.messages[0].parts[0].text, /Notes \(1\/10\)/)
+  assert.match(status.messages[0].parts[0].text, /Yes, please handle both input validation and error reporting\./)
+}
+
+// --- Scenario 6: plain-text /goal note without text is rejected ---
+
+{
+  const { transformOutput } = await sendPlainTextCommand("/goal note")
+  const parts = transformOutput.messages[0].parts
+  assert.match(parts[0].text, /No note text provided/)
+}
+
+// --- Scenario 7: plain-text /goal with advanced flag is rejected ---
 
 {
   const { transformOutput } = await sendPlainTextCommand("/goal set new objective --max-turns 5")
@@ -131,7 +157,7 @@ async function sendPlainTextCommand(text) {
   assert.match(parts[0].text, /Plain-text.*not supported/)
 }
 
-// --- Scenario 6: plain-text /goal clear removes the goal ---
+// --- Scenario 8: plain-text /goal clear removes the goal ---
 
 {
   const { transformOutput } = await sendPlainTextCommand("/goal clear")
@@ -144,7 +170,7 @@ async function sendPlainTextCommand(text) {
   assert.match(after.messages[0].parts[0].text, /No active goal/)
 }
 
-// --- Scenario 7: bare-objective path treats unknown first token as condition ---
+// --- Scenario 9: bare-objective path treats unknown first token as condition ---
 
 {
   // The plain-text path treats any unknown first token as a bare objective

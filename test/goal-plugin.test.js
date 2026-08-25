@@ -60,6 +60,9 @@ const {
   totalTokensForMessage,
   userInterventionDetected,
   xdgStateFilePath,
+  appendGoalNote,
+  maxGoalNoteLength: MAX_GOAL_NOTE_LENGTH,
+  maxGoalNotes: MAX_GOAL_NOTES,
 } = testInternals
 
 function sessionStatePath(stateFilePath, sessionID) {
@@ -1142,6 +1145,50 @@ test("buildGoalBlock omits empty schema fields", () => {
   assert.equal(block.includes("<success_criteria>"), false)
   assert.equal(block.includes("<constraints>"), false)
   assert.equal(block.includes("Mode: ordered"), false)
+})
+
+test("buildGoalBlock injects goal_notes when notes are present", () => {
+  const block = buildGoalBlock({
+    condition: "ship it",
+    notes: [
+      "Use error-handling on every input boundary.",
+      "Prefer extracting helpers into a shared module.",
+    ],
+  })
+  assert.match(block, /<goal_notes>/)
+  assert.match(block, /Use error-handling on every input boundary\./)
+  assert.match(block, /Prefer extracting helpers into a shared module\./)
+  // Each note appears as a list item.
+  assert.match(block, /\n {2}- Use error-handling/)
+  assert.match(block, /\n {2}- Prefer extracting helpers/)
+})
+
+test("buildGoalBlock omits goal_notes when notes are empty or not an array", () => {
+  const empty = buildGoalBlock({ condition: "ship it", notes: [] })
+  assert.equal(empty.includes("<goal_notes>"), false)
+  const missing = buildGoalBlock({ condition: "ship it" })
+  assert.equal(missing.includes("<goal_notes>"), false)
+})
+
+test("appendGoalNote accepts a non-empty trimmed string and bumps notes", () => {
+  const goal = { notes: [] }
+  const result = appendGoalNote(goal, "  yes, add error handling  ")
+  assert.equal(result.ok, true)
+  assert.equal(goal.notes.length, 1)
+  assert.equal(goal.notes[0], "yes, add error handling")
+})
+
+test("appendGoalNote rejects empty, oversize, and quota cases", () => {
+  const goal = { notes: [] }
+  assert.equal(appendGoalNote(goal, "").ok, false, "empty string")
+  assert.equal(appendGoalNote(goal, "   ").ok, false, "whitespace-only")
+  assert.equal(appendGoalNote(goal, 42).ok, false, "non-string")
+  assert.equal(appendGoalNote(goal, "x".repeat(MAX_GOAL_NOTE_LENGTH + 1)).ok, false, "oversize")
+  // Quota: fill to MAX_GOAL_NOTES, then reject the next.
+  for (let i = 0; i < MAX_GOAL_NOTES; i += 1) {
+    assert.equal(appendGoalNote(goal, `note ${i}`).ok, true)
+  }
+  assert.equal(appendGoalNote(goal, "one too many").ok, false, "quota reached")
 })
 
 test("/goal surfaces success criteria, constraints, and mode in creation and status", async () => {
@@ -4919,6 +4966,7 @@ test("formatStatus includes all key fields", () => {
     stopped: true,
     stopReason: "blocked",
     blockedReason: "Need API key",
+    notes: ["Use error-handling on every input boundary."],
     lastCheckpoint: { summary: "Inspected the repo and found the failing hook.", timestamp: Date.now() - 2000 },
   }
   const status = formatStatus(goal)
@@ -4932,6 +4980,8 @@ test("formatStatus includes all key fields", () => {
   assert.match(status, /Recent checkpoint:/)
   assert.match(status, /Blocked reason: Need API key/)
   assert.match(status, /Suggested action: address the blocker, then run \/goal resume/)
+  assert.match(status, /Notes \(1\/10\)/)
+  assert.match(status, /Use error-handling on every input boundary\./)
 })
 
 test("goalDisplayState and formatStatus distinguish active, paused, and blocked goals", () => {
@@ -7929,10 +7979,12 @@ test("GoalPlugin registers every goal tool by default without an external helper
     "get_goal_history",
     "goal_block",
     "goal_complete",
+    "goal_note",
     "goal_pause",
     "goal_resume",
     "goal_set",
     "goal_status",
+    "note_goal",
     "set_goal",
     "update_goal",
   ])
@@ -8076,10 +8128,12 @@ test("buildAgentTools wraps handlers into OpenCode tool defs and routes by sessi
     "get_goal_history",
     "goal_block",
     "goal_complete",
+    "goal_note",
     "goal_pause",
     "goal_resume",
     "goal_set",
     "goal_status",
+    "note_goal",
     "set_goal",
     "update_goal",
   ])

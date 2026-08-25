@@ -1,10 +1,64 @@
-# opencode-goal-plugin
+# opencode-goal-ext
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+A fork of [opencode-goal-plugin](https://github.com/willytop8/OpenCode-goal-plugin) v0.8.2 that adds plain-text `/goal ...` command support for OpenCode's HTTP API and web UI.
+
+## What's new in this fork
+
+The upstream plugin only handles `/goal` when it arrives through OpenCode's slash-command boundary (TUI). The web UI and HTTP API send user messages as plain text — `command.execute.before` never sees them, so the goal system was effectively unreachable from those surfaces.
+
+This fork adds a second routing path:
+
+- `parseGoalSubcommand`, `executePlainTextGoalCommand`, `createPlainTextGoal` helpers mirror the slash-command path but return a structured `{text, startsWork, preserveFiles}` result instead of mutating `output.parts`.
+- `chat.message` detects plain-text commands (`isPlainCommand && !commandTurn && currentMessageID`), routes them through `executePlainTextGoalCommand`, and stages the replacement parts in `runtime.plainTextCommandResults` keyed by user message id.
+- `experimental.chat.messages.transform` consumes the staged parts by `message.info.id`, replaces `message.parts` in place, and deletes the entry. No-op for unrelated turns.
+- Critical: the plain-text path does **not** set `runtime.activeCommandTurns` because the slash-command path's `retireCompletedCommandTurnOnIdle` hook doesn't fire for plain-text turns — leaving it set would block tool calls for every subsequent turn.
+
+End-to-end verified on a live OpenCode 1.18.22 server:
+
+```
+POST /session/{id}/message
+{"parts":[{"type":"text","text":"/goal <objective>"}]}
+
+→ state.json has condition: "<objective>", lastStatus: "Goal set."
+→ model receives the routed text as a fresh user instruction or control envelope
+→ HTTP /goal status returns full status block (budget, tokens, timer)
+```
+
+## Supported plain-text subcommands
+
+| Subcommand | Behaviour |
+|---|---|
+| (bare) `<objective>` | Set a new goal with the given objective |
+| `set <objective>` / `add <objective>` | Same as bare |
+| `status` | Current goal status |
+| `history` | Goal history |
+| `list` | List goals in the session |
+| `pause` | Pause active goal |
+| `resume` | Resume paused goal |
+| `clear` | Clear goal(s) |
+
+Advanced flags (`--max-turns`, `--success`, `--constraints`, `--sequence`) are intentionally rejected with a helpful message because they require the full slash-command parser. Users on the HTTP path can fall back to the `goal_set` tool for those.
+
+## Compatibility
+
+Same as upstream — see [Compatibility snapshot](#compatibility-snapshot) below. Built and tested against OpenCode 1.18.22.
+
+---
+
+## Upstream
+
+This is a fork of [opencode-goal-plugin](https://github.com/willytop8/OpenCode-goal-plugin) by [willytop8](https://github.com/willytop8). All original code is MIT-licensed; see [LICENSE](LICENSE) for full attribution. Bug fixes and improvements from this fork are welcome as pull requests.
+
+---
+
+# opencode-goal-plugin (upstream)
 
 [![npm version](https://img.shields.io/npm/v/opencode-goal-plugin)](https://www.npmjs.com/package/opencode-goal-plugin)
 [![npm downloads](https://img.shields.io/npm/dm/opencode-goal-plugin)](https://www.npmjs.com/package/opencode-goal-plugin)
 [![CI](https://github.com/willytop8/OpenCode-goal-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/willytop8/OpenCode-goal-plugin/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/willytop8/OpenCode-goal-plugin/actions/workflows/codeql.yml/badge.svg)](https://github.com/willytop8/OpenCode-goal-plugin/actions/workflows/codeql.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A session-scoped `/goal` workflow for [OpenCode](https://opencode.ai/).
 

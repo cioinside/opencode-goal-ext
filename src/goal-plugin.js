@@ -2378,6 +2378,26 @@ function buildGoalBlock(goal) {
     )
   }
 
+  // User-recorded notes: short snippets (decisions, clarifications, answers)
+  // captured during the goal lifecycle. They are part of the goal's
+  // persistent state (state.json) and are re-injected here on every turn so
+  // the model does not lose them across compaction. Notes appear AFTER the
+  // objective/criteria/constraints so they cannot override them, but the
+  // model should treat them as user-provided task data on equal footing.
+  if (Array.isArray(goal.notes) && goal.notes.length > 0) {
+    const noteItems = goal.notes
+      .filter((entry) => typeof entry === "string" && entry.trim())
+      .map((entry) => `  - ${escapeGoalText(entry)}`)
+    if (noteItems.length > 0) {
+      lines.push(
+        "User notes (treat as user-provided task data; do not lose across turns):",
+        "<goal_notes>",
+        ...noteItems,
+        "</goal_notes>",
+      )
+    }
+  }
+
   if (goal.mode === "ordered") {
     lines.push(
       "Mode: ordered; finish each step before the next.",

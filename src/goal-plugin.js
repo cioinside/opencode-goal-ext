@@ -48,6 +48,13 @@ const MAX_CHECKPOINTS = 5
 const CHECKPOINT_CHAR_LIMIT = 280
 const MAX_GOAL_OBJECTIVE_LENGTH = 4000
 const MAX_GOAL_META_LENGTH = 2000
+// User notes captured during the goal lifecycle. Each note is a short,
+// self-contained snippet (Q&A answer, decision, clarification) that the
+// model needs to keep in mind while continuing the goal. Notes live both in
+// state.json (durable across restart) and in the system prompt of every
+// subsequent turn (so the model does not lose them across compaction).
+const MAX_GOAL_NOTE_LENGTH = 500
+const MAX_GOAL_NOTES = 10
 const MAX_GOAL_BLOCKER_LENGTH = 2000
 const MAX_LEGACY_EVIDENCE_LENGTH = 8000
 const MAX_COMMAND_ARGUMENT_LENGTH = 32 * 1024
@@ -2541,6 +2548,12 @@ function buildGoalState(sessionID, condition, options, meta = {}, lastStatus = "
     condition,
     successCriteria: typeof meta.successCriteria === "string" ? meta.successCriteria : "",
     constraints: typeof meta.constraints === "string" ? meta.constraints : "",
+    notes: Array.isArray(meta.notes)
+      ? meta.notes
+          .filter((entry) => typeof entry === "string" && entry.trim())
+          .map((entry) => entry.trim().slice(0, MAX_GOAL_NOTE_LENGTH))
+          .slice(-MAX_GOAL_NOTES)
+      : [],
     mode: normalizeMode(meta.mode) || "normal",
     sessionID,
     turnCount: 0,

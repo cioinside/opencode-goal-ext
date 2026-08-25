@@ -762,6 +762,14 @@ function formatStatus(
   ]
   if (goal.successCriteria) lines.push(`Success criteria: ${goal.successCriteria}`)
   if (goal.constraints) lines.push(`Constraints: ${goal.constraints}`)
+  if (Array.isArray(goal.notes) && goal.notes.length > 0) {
+    lines.push(`Notes (${goal.notes.length}/${MAX_GOAL_NOTES}):`)
+    for (const entry of goal.notes) {
+      if (typeof entry === "string" && entry.trim()) {
+        lines.push(`  - ${entry}`)
+      }
+    }
+  }
   if (goal.mode && goal.mode !== "normal") lines.push(`Mode: ${goal.mode}`)
   lines.push(
     `Auto-continues sent: ${goal.turnCount}/${goal.options.maxTurns}`,
